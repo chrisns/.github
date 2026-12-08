@@ -3,14 +3,53 @@ on:
   workflow_call:
 
 jobs:
+  detect:
+    name: Detect languages
+    if: github.event.repository.visibility == 'public'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.map.outputs.matrix }}
+      any: ${{ steps.map.outputs.any }}
+    steps:
+      - name: Map repository languages to CodeQL languages
+        id: map
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          langs="$(gh api "repos/${REPO}/languages" --jq 'keys[]' 2>/dev/null || true)"
+          matrix="$(printf '%s\n' "$langs" | jq -R -s -c '
+            [ splits("\n") ]
+            | map(
+                { "C": "c-cpp", "C++": "c-cpp", "C#": "csharp", "Go": "go",
+                  "Java": "java-kotlin", "Kotlin": "java-kotlin",
+                  "JavaScript": "javascript-typescript", "TypeScript": "javascript-typescript",
+                  "Python": "python", "Ruby": "ruby", "Swift": "swift" }[.] // empty )
+            | unique
+            | map({ language: .,
+                    "build-mode": (if (. == "c-cpp" or . == "javascript-typescript" or . == "python" or . == "ruby")
+                                   then "none" else "autobuild" end) })
+          ')"
+          count="$(printf '%s' "$matrix" | jq 'length')"
+          echo "matrix={\"include\":${matrix}}" >> "$GITHUB_OUTPUT"
+          if [ "$count" -gt 0 ]; then echo "any=true" >> "$GITHUB_OUTPUT"; else echo "any=false" >> "$GITHUB_OUTPUT"; fi
+          echo "Detected CodeQL languages: ${matrix}"
+
   CodeQL:
     name: CodeQL
-    if: github.event.repository.visibility == 'public'
+    needs: detect
+    if: needs.detect.outputs.any == 'true'
     runs-on: ubuntu-latest
     permissions:
       security-events: write
       contents: read
       actions: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.detect.outputs.matrix) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
@@ -18,11 +57,13 @@ jobs:
           fetch-depth: 2
       - name: Initialize CodeQL
         uses: github/codeql-action/init@4e828ff8d448a8a6e532957b1811f387a63867e8 # v3.30.0
-        continue-on-error: true
-        id: initcodeql
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
       - name: Autobuild
-        if: steps.initcodeql.outcome == 'success'
+        if: matrix.build-mode == 'autobuild'
         uses: github/codeql-action/autobuild@4e828ff8d448a8a6e532957b1811f387a63867e8 # v3.30.0
       - name: Perform CodeQL Analysis
-        if: steps.initcodeql.outcome == 'success'
         uses: github/codeql-action/analyze@4e828ff8d448a8a6e532957b1811f387a63867e8 # v3.30.0
+        with:
+          category: "/language:${{ matrix.language }}"
